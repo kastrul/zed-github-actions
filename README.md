@@ -13,12 +13,14 @@
 > It runs the current official language server, makes completion, links and local reusable workflows work in Zed, and
 > adds syntax highlighting for expressions and `run:` scripts.
 
-GitHub Actions support for Zed, for workflow files in `.github/workflows/`.
+GitHub Actions support for Zed, for workflow files in `.github/workflows/` and for `action.yml` files.
 
 ## Features
 
 - Diagnostics from the official [GitHub Actions language server](https://github.com/actions/languageservices), such as
   unknown keys, invalid values, and missing required inputs.
+- Diagnostics from [actionlint](https://github.com/rhysd/actionlint), if it's installed, such as script injection
+  risks, outdated actions, and bugs in `run:` scripts. See [actionlint](#actionlint).
 - Completion of keys and values, and of contexts and functions inside `${{ ... }}`.
 - Completion of action inputs under `with:`, for example `node-version` for `actions/setup-node`. This needs a
   [GitHub token](#github-token).
@@ -54,11 +56,17 @@ taking over every YAML file. Map your workflow files to it in your Zed settings 
 	"file_types": {
 		"GitHub Actions": [
 			"**/.github/workflows/*.yml",
-			"**/.github/workflows/*.yaml"
+			"**/.github/workflows/*.yaml",
+			"**/action.yml",
+			"**/action.yaml"
 		]
 	}
 }
 ```
+
+The last two globs are for the metadata files of actions. The language server recognizes them by name and checks them
+against the metadata syntax instead of the workflow syntax. Leave them out if your repository uses these file names for
+something else.
 
 The [Ansible](https://github.com/kartikvashistha/zed-ansible) and
 [Docker Compose](https://github.com/eth0net/zed-docker-compose) extensions use the same approach.
@@ -85,6 +93,35 @@ don't use the GitHub CLI, create a personal access token:
   `workflow` for private repositories.
 - A [fine-grained token](https://github.com/settings/personal-access-tokens/new) needs access to "Public repositories",
   or to the repositories you work on with the `Workflows` repository permission.
+
+### actionlint
+
+The extension runs [actionlint](https://github.com/rhysd/actionlint) on workflows if it finds `actionlint` on your
+`PATH`. It doesn't install it. See actionlint's
+[installation guide](https://github.com/rhysd/actionlint/blob/main/docs/install.md), and restart the language server
+afterwards. actionlint checks `run:` scripts only if [ShellCheck](https://www.shellcheck.net) (for bash) or
+[pyflakes](https://github.com/PyCQA/pyflakes) (for Python) is installed too.
+
+actionlint reads its [configuration](https://github.com/rhysd/actionlint/blob/main/docs/config.md) from
+`.github/actionlint.yaml`. It doesn't check `action.yml` files. Findings that the language server reports at the same
+place are left out.
+
+To turn it off:
+
+```jsonc
+{
+	"lsp": {
+		"gh-actions-language-server": {
+			"initialization_options": {
+				"actionlint": false
+			}
+		}
+	}
+}
+```
+
+For more security checks, install the [zizmor extension](https://zed.dev/extensions/zizmor), which also supports this
+extension's language.
 
 ## Settings
 
@@ -149,9 +186,10 @@ shows, without resolving symlinks.
 
 - The language server is the [`@actions/languageserver`](https://www.npmjs.com/package/@actions/languageserver) npm
   package from [actions/languageservices](https://github.com/actions/languageservices). The extension installs the
-  latest version.
+  latest version, and keeps using the installed one if it can't reach the npm registry.
 - The server is written for VS Code. The extension starts it through a Node script, [`src/proxy.mjs`](src/proxy.mjs),
-  that changes three things and passes every other message through:
+  that adds the findings of actionlint to the server's diagnostics, changes three things, and passes every other message
+  through:
   - The server reads local reusable workflows with a custom `actions/readFile` request, which Zed doesn't support. The
     script reads the file from disk and answers the request.
   - On a blank line, the server returns completion edits that reach past the end of the line, and Zed drops them. The
@@ -169,6 +207,8 @@ shows, without resolving symlinks.
 ## Development
 
 See [Developing Extensions](https://zed.dev/docs/extensions/developing-extensions) in the Zed docs.
+
+Run `cargo test` for the extension and `node --test tests/*.test.mjs` for the proxy script.
 
 ## License
 

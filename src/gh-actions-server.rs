@@ -36,7 +36,16 @@ impl GitHubActionsExtension {
 
 		set_language_server_installation_status(id, &CheckingForUpdate);
 
-		let latest_version = npm_package_latest_version(package_name)?;
+		let latest_version = match npm_package_latest_version(package_name) {
+			Ok(version) => version,
+			// Offline, or the registry is down: use the installed version, and check
+			// again the next time the server starts.
+			Err(error) if installed_version.is_some() => {
+				println!("Failed to check for a new version of {package_name}: {error}");
+				return Ok(());
+			}
+			Err(error) => return Err(error),
+		};
 
 		if installed_version.as_ref() != Some(&latest_version) {
 			println!("Installing {package_name}@{latest_version}...");
@@ -180,7 +189,7 @@ impl Extension for GitHubActionsExtension {
 	fn language_server_command(
 		&mut self,
 		language_server_id: &LanguageServerId,
-		_worktree: &Worktree,
+		worktree: &Worktree,
 	) -> Result<Command> {
 		self.install_package_if_needed(language_server_id, PACKAGE_NAME)?;
 
@@ -196,7 +205,13 @@ impl Extension for GitHubActionsExtension {
 		Ok(Command {
 			command: node_binary_path()?,
 			args: vec![proxy_path, Self::binary_path(), "--stdio".to_string()],
-			env: Default::default(),
+			// Zed adds these to the shell environment, so actionlint finds shellcheck and
+			// pyflakes on the user's `PATH`.
+			env: worktree
+				.which("actionlint")
+				.map(|path| ("ACTIONLINT_PATH".to_string(), path))
+				.into_iter()
+				.collect(),
 		})
 	}
 

@@ -69,6 +69,16 @@ jobs:
           --output-path lcov.info \
           --doctests \
 
+  proxy:
+    name: proxy
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v5
+    - name: Test proxy script
+      run: node --test tests/*.test.mjs
+
   miri:
     runs-on: ubuntu-latest
 
