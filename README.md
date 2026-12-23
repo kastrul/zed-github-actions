@@ -19,8 +19,8 @@ GitHub Actions support for Zed, for workflow files in `.github/workflows/` and f
 
 - Diagnostics from the official [GitHub Actions language server](https://github.com/actions/languageservices), such as
   unknown keys, invalid values, and missing required inputs.
-- Diagnostics from [actionlint](https://github.com/rhysd/actionlint), if it's installed, such as script injection
-  risks, outdated actions, and bugs in `run:` scripts. See [actionlint](#actionlint).
+- Diagnostics from [actionlint](https://github.com/rhysd/actionlint), if it's installed, such as script injection risks,
+  outdated actions, and bugs in `run:` scripts. See [actionlint](#actionlint).
 - Completion of keys and values, and of contexts and functions inside `${{ ... }}`.
 - Completion of action inputs under `with:`, for example `node-version` for `actions/setup-node`. This needs a
   [GitHub token](#github-token).
@@ -28,6 +28,7 @@ GitHub Actions support for Zed, for workflow files in `.github/workflows/` and f
   (`./.github/workflows/x.yml` or `$/.github/workflows/x.yml`).
 - Documentation on hover.
 - Ctrl+click on `uses:` opens actions and remote workflows on GitHub, and local workflows in Zed.
+- A code action that pins actions and reusable workflows to commit SHAs. See [Pinning actions](#pinning-actions).
 - An experimental quick fix that adds the missing required inputs of an action step. Turn it on with
   `"experimentalFeatures": { "missingInputsQuickfix": true }` in the [settings](#settings).
 - Readable descriptions of `cron` schedules as inlay hints. Zed shows inlay hints only when
@@ -126,6 +127,23 @@ To turn it off:
 For more security checks, install the [zizmor extension](https://zed.dev/extensions/zizmor), which also supports this
 extension's language.
 
+### Pinning actions
+
+A tag such as `v5` can be moved to other code, but a commit SHA can't. To pin an action, put the cursor on its `uses:`
+line, open the code actions (`editor: toggle code actions`), and pick "Pin ... to its commit SHA":
+
+```diff
+-- uses: actions/checkout@v5
++- uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+```
+
+To pin several actions at once, select their lines first. Dependabot and Renovate can still update pinned actions, and
+update the version in the comment too.
+
+The extension asks the GitHub API for the commit when you pick the code action. This works without a
+[GitHub token](#github-token) for public repositories, but GitHub allows fewer requests then. If you set `gitHubApiUrl`,
+the extension uses that API instead.
+
 ### Run buttons
 
 Workflows with a `workflow_dispatch` trigger get a run button next to it. It offers two tasks, which both need the
@@ -217,14 +235,16 @@ shows, without resolving symlinks.
   package from [actions/languageservices](https://github.com/actions/languageservices). The extension installs the
   latest version, and keeps using the installed one if it can't reach the npm registry.
 - The server is written for VS Code. The extension starts it through a Node script, [`src/proxy.mjs`](src/proxy.mjs),
-  that adds the findings of actionlint to the server's diagnostics, changes three things, and passes every other message
-  through:
+  that adds the findings of actionlint and the code action for pinning, changes four things, and passes every other
+  message through:
   - The server reads local reusable workflows with a custom `actions/readFile` request, which Zed doesn't support. The
     script reads the file from disk and answers the request.
   - On a blank line, the server returns completion edits that reach past the end of the line, and Zed drops them. The
     script shortens the edits to the end of the line.
   - The server's links to `uses: $/...` workflows point into a `$` directory that doesn't exist. The script removes that
     directory from the link.
+  - Inside `run:` scripts, the server shows a hover that only lists the available contexts and covers the script. The
+    script drops it. Hovers on the `run:` key and on expressions still work.
 - YAML parsing uses [zed-industries/tree-sitter-yaml](https://github.com/zed-industries/tree-sitter-yaml).
 - Expressions are parsed by [FlyinPancake/tree-sitter-gh-actions-expressions][expressions-fork], a fork of
   [Hdoc1509/tree-sitter-gh-actions-expressions][expressions-upstream]. The fork parses single-character names,

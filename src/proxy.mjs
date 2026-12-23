@@ -9,9 +9,13 @@
 //   edits; Zed drops the completion.
 // - It fixes links to `uses: $/...` workflows. The server joins the raw `$/...`
 //   reference onto the workspace URI, so the link points into a `$` directory.
+// - It drops the hovers on `run:` scripts. They only list the available contexts,
+//   and cover the script while it's being edited.
 //
-// It also runs actionlint on workflows, if the `ACTIONLINT_PATH` environment
-// variable is set, and adds the findings to the server's diagnostics.
+// It also adds two features:
+// - It runs actionlint on workflows, if the `ACTIONLINT_PATH` environment variable
+//   is set, and adds the findings to the server's diagnostics.
+// - It offers a code action that pins the actions in `uses:` to commit SHAs.
 //
 // Usage: node proxy.mjs <server> [args...]
 import { spawn } from "node:child_process";
@@ -29,15 +33,20 @@ server.on("error", (error) => {
 
 // The server uses full document sync, so every change carries the whole text.
 const documents = new Map();
+// URI -> version of that text.
+const versions = new Map();
 // `workspaceUri`s from the `repos` initialization option.
 let workspaces = [];
 // Id -> request, for the requests whose responses need fixing.
 const requests = new Map();
+// Where to look up commits, from the server's initialization options.
+let github = {};
 
 // Off if actionlint isn't installed, or with `"actionlint": false` in the
 // initialization options.
 let actionlint = process.env.ACTIONLINT_PATH;
 const LINT_DELAY_MS = 200;
+const LOOKUP_TIMEOUT_MS = 10_000;
 // URI -> { abort } of the scheduled or running actionlint process.
 const lintRuns = new Map();
 // URI -> diagnostics. LSP diagnostics replace all earlier ones of the document, so
@@ -52,25 +61,59 @@ readMessages(process.stdin, (frame, body) => {
 	if (method === "initialize") {
 		workspaces = (params.initializationOptions?.repos ?? []).map((repo) => repo.workspaceUri);
 		if (params.initializationOptions?.actionlint === false) actionlint = undefined;
+		github = {
+			url: (params.initializationOptions?.gitHubApiUrl || "https://api.github.com").replace(/\/+$/, ""),
+			token: params.initializationOptions?.sessionToken,
+		};
+		requests.set(id, { method, params });
 	} else if (method === "textDocument/didOpen") {
 		documents.set(params.textDocument.uri, params.textDocument.text);
+		versions.set(params.textDocument.uri, params.textDocument.version);
 		scheduleLint(params.textDocument.uri);
 	} else if (method === "textDocument/didChange") {
 		const text = params.contentChanges.at(-1)?.text;
 		if (text !== undefined) {
 			documents.set(params.textDocument.uri, text);
+			versions.set(params.textDocument.uri, params.textDocument.version);
 			scheduleLint(params.textDocument.uri);
 		}
 	} else if (method === "textDocument/didClose") {
 		const { uri } = params.textDocument;
 		lintRuns.get(uri)?.abort();
-		for (const map of [documents, lintRuns, serverDiagnostics, lintDiagnostics]) map.delete(uri);
-	} else if (method === "textDocument/completion" || method === "textDocument/documentLink") {
-		requests.set(id, { method, uri: params.textDocument.uri });
+		for (const map of [documents, versions, lintRuns, serverDiagnostics, lintDiagnostics]) map.delete(uri);
+	} else if (method === "codeAction/resolve") {
+		// The server doesn't implement this request.
+		resolveCodeAction(id, params);
+		return;
+	} else if (method in responseFixes) {
+		requests.set(id, { method, params });
 	}
 	server.stdin.write(frame);
 });
 process.stdin.on("end", () => server.stdin.end());
+
+// Method -> function that returns the fixed result of a request.
+const responseFixes = {
+	initialize(result) {
+		const provider = result?.capabilities?.codeActionProvider;
+		if (provider) result.capabilities.codeActionProvider = { ...provider, resolveProvider: true };
+		return result;
+	},
+	"textDocument/completion"(result, { textDocument }) {
+		clipCompletionEdits(result, documents.get(textDocument.uri));
+		return result;
+	},
+	"textDocument/documentLink"(result) {
+		fixDocumentLinks(result);
+		return result;
+	},
+	"textDocument/hover"(result, { textDocument }) {
+		return isScriptHover(result, documents.get(textDocument.uri)) ? null : result;
+	},
+	"textDocument/codeAction"(result, params) {
+		return [...(result ?? []), ...pinActions(params)];
+	},
+};
 
 // Server -> Zed: answer `actions/readFile`, fix the responses above, forward
 // everything else.
@@ -84,11 +127,7 @@ readMessages(server.stdout, (frame, body) => {
 		publishDiagnostics(message.params.uri);
 	} else if (request) {
 		requests.delete(message.id);
-		if (request.method === "textDocument/completion") {
-			clipCompletionEdits(message.result, documents.get(request.uri));
-		} else {
-			fixDocumentLinks(message.result);
-		}
+		if (!message.error) message.result = responseFixes[request.method](message.result, request.params);
 		send(process.stdout, message);
 	} else {
 		process.stdout.write(frame);
@@ -128,6 +167,111 @@ function fixDocumentLinks(links) {
 			}
 		}
 	}
+}
+
+/**
+ * Checks if a hover covers a whole `run:` script. Hovers on expressions in a script
+ * have a smaller range. Values of other keys named `run`, such as an action's input,
+ * may have a description, which comes before the list of contexts.
+ */
+function isScriptHover(hover, text) {
+	const contents = hover?.contents?.value ?? hover?.contents;
+	if (!hover?.range || typeof contents !== "string" || !contents.trimStart().startsWith("Available expression")) {
+		return false;
+	}
+	const { line, character } = hover.range.start;
+	const before = text?.split(/\r?\n/)[line]?.slice(0, character);
+	return /^\s*(?:-\s+)?(["']?)run\1\s*:\s+$/.test(before ?? "");
+}
+
+/** Offers to pin the actions and reusable workflows on the lines of the range. */
+function pinActions({ textDocument: { uri }, range, context }) {
+	const kind = "quickfix";
+	if (context?.only && !context.only.some((only) => only === "" || only === kind)) return [];
+	const found = findUnpinned(uri, range);
+	if (found.length === 0) return [];
+	const title =
+		found.length === 1
+			? `Pin ${found[0].name}@${found[0].ref} to its commit SHA`
+			: `Pin ${found.length} actions to their commit SHAs`;
+	// The commits are only looked up in `codeAction/resolve`, once the user picks the
+	// action. Zed asks for code actions whenever the cursor moves.
+	return [{ title, kind, data: { pin: { uri, range } } }];
+}
+
+/** Finds `uses: owner/repo/path@ref`, unless the ref is a commit SHA already. */
+function findUnpinned(uri, { start, end }) {
+	const lines = documents.get(uri)?.split(/\r?\n/) ?? [];
+	// A selection of whole lines ends at the start of the next line.
+	const last = end.line > start.line && end.character === 0 ? end.line - 1 : end.line;
+	const found = [];
+	for (let line = start.line; line <= Math.min(last, lines.length - 1); line++) {
+		const match =
+			/^\s*(?:-\s+)?uses:\s+(["']?)((\w[\w.-]*\/[\w.-]+)(?:\/[^\s@"']+)?)@([^\s"']+)\1(?=\s*$|\s+#)/.exec(lines[line]);
+		if (!match || /^[0-9a-f]{40}$/i.test(match[4])) continue;
+		const [{ length }, quote, name, repo, ref] = match;
+		found.push({ line, start: length - quote.length - ref.length, end: length, quote, name, repo, ref });
+	}
+	return found;
+}
+
+async function resolveCodeAction(id, action) {
+	const response = { jsonrpc: "2.0", id };
+	try {
+		const pin = action.data?.pin;
+		response.result = pin ? { ...action, edit: await pinEdit(pin) } : action;
+	} catch (error) {
+		// Zed shows the message to the user.
+		response.error = { code: -32803, message: error.message };
+	}
+	send(process.stdout, response);
+}
+
+async function pinEdit({ uri, range }) {
+	// The document may change during the lookup. With the version, Zed applies the
+	// edits to the text they were made for.
+	const version = versions.get(uri) ?? null;
+	const lookups = new Map();
+	const edits = await Promise.all(
+		findUnpinned(uri, range).map(async ({ line, start, end, quote, repo, ref }) => {
+			const key = `${repo}@${ref}`;
+			if (!lookups.has(key)) lookups.set(key, commitSha(repo, ref));
+			return {
+				range: { start: { line, character: start }, end: { line, character: end } },
+				// Dependabot and Renovate read the version from the comment and update it.
+				newText: `${await lookups.get(key)}${quote} # ${ref}`,
+			};
+		}),
+	);
+	return { documentChanges: [{ textDocument: { uri, version }, edits }] };
+}
+
+/** Asks GitHub for the commit of a tag or branch. */
+async function commitSha(repo, ref) {
+	const url = `${github.url}/repos/${repo}/commits/${ref.split("/").map(encodeURIComponent).join("/")}`;
+	let status;
+	// Organizations can block a token from their public repositories, so try again
+	// without it.
+	for (const token of github.token ? [github.token, undefined] : [undefined]) {
+		const response = await fetch(url, {
+			headers: {
+				Accept: "application/vnd.github.sha",
+				"User-Agent": "zed-github-actions",
+				...(token && { Authorization: `Bearer ${token}` }),
+			},
+			signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
+		}).catch((error) => {
+			throw new Error(`Couldn't reach GitHub to look up ${repo}@${ref}: ${error.cause?.message ?? error.message}`);
+		});
+		const body = (await response.text()).trim();
+		if (response.ok && /^[0-9a-f]{40}$/.test(body)) return body;
+		status ??= response.status;
+	}
+	throw new Error(
+		status === 404 || status === 422
+			? `Couldn't find ${repo}@${ref} on GitHub`
+			: `Couldn't look up ${repo}@${ref}: GitHub answered with status ${status}`,
+	);
 }
 
 async function respond(id, uri) {
