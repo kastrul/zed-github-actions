@@ -1,0 +1,15 @@
+[
+	{
+		"label": "Run $ZED_FILENAME on GitHub (current branch)",
+		"command": "gh workflow run \"$WORKFLOW\" --ref \"$(git branch --show-current)\"",
+		"env": { "WORKFLOW": "$ZED_FILENAME" },
+		"cwd": "$ZED_DIRNAME",
+		"tags": ["github-actions-dispatch"]
+	},
+	{
+		"label": "Pick a workflow and its inputs, and run it on GitHub (current branch)",
+		"command": "gh workflow run --ref \"$(git branch --show-current)\"",
+		"cwd": "$ZED_DIRNAME",
+		"tags": ["github-actions-dispatch"]
+	}
+]

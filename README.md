@@ -32,6 +32,9 @@ GitHub Actions support for Zed, for workflow files in `.github/workflows/` and f
   `"experimentalFeatures": { "missingInputsQuickfix": true }` in the [settings](#settings).
 - Readable descriptions of `cron` schedules as inlay hints. Zed shows inlay hints only when
   `"inlay_hints": { "enabled": true }` is set in your Zed settings.
+- An outline of the top-level keys, jobs and steps. Steps are listed by their `name:`, or by their first key if `name:`
+  isn't one of the first two.
+- Buttons that run workflows on GitHub. See [Run buttons](#run-buttons).
 - Syntax highlighting of `${{ ... }}` expressions and of `if:` conditions.
 - Syntax highlighting of `run:` scripts as bash, PowerShell or Python. The extension uses the step's `shell:`, then the
   job's `defaults.run.shell`, then the runner's default, which is PowerShell on Windows runners and bash elsewhere. It
@@ -123,6 +126,28 @@ To turn it off:
 For more security checks, install the [zizmor extension](https://zed.dev/extensions/zizmor), which also supports this
 extension's language.
 
+### Run buttons
+
+Workflows with a `workflow_dispatch` trigger get a run button next to it. It offers two tasks, which both need the
+[GitHub CLI](https://cli.github.com) and use the version of the workflow that's pushed to the current branch:
+
+- Run this workflow. This fails if the workflow has required inputs without a default.
+- Pick a workflow, and enter its inputs.
+
+The extension also marks jobs with the tag `github-actions-job`, but has no task for it. To run jobs locally with
+[act](https://nektosact.com), for example, add this to your [Zed tasks](https://zed.dev/docs/tasks) (`tasks.json`):
+
+```jsonc
+[
+	{
+		"label": "act: $ZED_CUSTOM_job",
+		"command": "act",
+		"args": ["--workflows", "$ZED_FILE", "--job", "$ZED_CUSTOM_job"],
+		"tags": ["github-actions-job"]
+	}
+]
+```
+
 ## Settings
 
 The language server takes its settings from `lsp.gh-actions-language-server.initialization_options`. The extension sends
@@ -141,6 +166,7 @@ these defaults, and each key you set replaces the default for that key:
 						"id": 0,
 						"owner": "<owner>",
 						"name": "<repo>",
+						// `true` for organizations, see "Repository" below
 						"organizationOwned": false,
 						"workspaceUri": "file:///path/to/worktree/"
 					}
@@ -155,8 +181,7 @@ these defaults, and each key you set replaces the default for that key:
 
 The extension runs `git remote get-url origin` in the worktree root to fill in `repos`. Local reusable workflows and
 action input completion need this entry. If git isn't installed or `origin` isn't on github.com, the extension sends no
-`repos`, and you can set it yourself. Set it too if the repository belongs to an organization, so the server also
-fetches the organization's secrets and variables. Zed replaces the whole array, so include every field:
+`repos`, and you can set it yourself. Zed replaces the whole array, so include every field:
 
 ```jsonc
 {
@@ -178,6 +203,9 @@ fetches the organization's secrets and variables. Zed replaces the whole array, 
 	}
 }
 ```
+
+If there's a [GitHub token](#github-token), the extension asks the GitHub API whether the owner is an organization and
+sets `organizationOwned`. The server then also fetches the organization's secrets and variables.
 
 `workspaceUri` has to match the start of the file URIs that Zed sends to the server. Use the project path that Zed
 shows, without resolving symlinks.

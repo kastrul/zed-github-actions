@@ -7,3 +7,10 @@ updates:
     commit-message:
       prefix: "deps(cargo):"
     open-pull-requests-limit: 4
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "deps(actions):"
+    open-pull-requests-limit: 4

@@ -1,16 +1,17 @@
 // Runs the proxy between a fake editor, a fake language server and a fake actionlint.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const path = (relative) => fileURLToPath(new URL(relative, import.meta.url));
 const WORKFLOW = "file:///repo/.github/workflows/ci.yml";
 // Longer than the proxy waits for more changes, plus the time to start actionlint.
 const SETTLE_MS = 1500;
 
-function start(context, { server = [], findings = [], options = {}, env = {} }) {
+function start(context, { server = [], findings = [], responses = {}, options = {}, env = {} }) {
 	const proxy = spawn(process.execPath, [path("../src/proxy.mjs"), path("fixtures/server.mjs")], {
 		stdio: ["pipe", "pipe", "inherit"],
 		env: {
@@ -18,12 +19,15 @@ function start(context, { server = [], findings = [], options = {}, env = {} }) 
 			ACTIONLINT_PATH: path("fixtures/actionlint.mjs"),
 			SERVER_DIAGNOSTICS: JSON.stringify(server),
 			FINDINGS: JSON.stringify(findings),
+			RESPONSES: JSON.stringify(responses),
 			...env,
 		},
 	});
 	context.after(() => proxy.kill());
 
 	const published = [];
+	// Id or method -> function that receives the next message with it.
+	const waiting = new Map();
 	let buffer = Buffer.alloc(0);
 	proxy.stdout.on("data", (chunk) => {
 		buffer = Buffer.concat([buffer, chunk]);
@@ -32,21 +36,35 @@ function start(context, { server = [], findings = [], options = {}, env = {} }) 
 			if (headerEnd === -1) return;
 			const end = headerEnd + 4 + Number(/\d+/.exec(buffer.subarray(0, headerEnd))[0]);
 			if (buffer.length < end) return;
-			published.push(JSON.parse(buffer.subarray(headerEnd + 4, end)).params.diagnostics);
+			const message = JSON.parse(buffer.subarray(headerEnd + 4, end));
 			buffer = buffer.subarray(end);
+			if (message.method === "textDocument/publishDiagnostics") published.push(message.params.diagnostics);
+			else waiting.get(message.id ?? message.method)?.(message);
 		}
 	});
 
-	const notify = (method, params) => {
-		const body = JSON.stringify({ jsonrpc: "2.0", method, params });
+	const send = (message) => {
+		const body = JSON.stringify({ jsonrpc: "2.0", ...message });
 		proxy.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
 	};
+	const notify = (method, params) => send({ method, params });
+	const receive = (key) => new Promise((resolve) => waiting.set(key, resolve));
 	notify("initialize", { initializationOptions: options });
 	return {
 		published,
 		open: (text, uri = WORKFLOW) => notify("textDocument/didOpen", { textDocument: { uri, text } }),
 		change: (text) =>
 			notify("textDocument/didChange", { textDocument: { uri: WORKFLOW }, contentChanges: [{ text }] }),
+		request: async (method) => {
+			const response = receive(1);
+			send({ id: 1, method, params: { textDocument: { uri: WORKFLOW } } });
+			return (await response).result;
+		},
+		readFile: async (path) => {
+			const file = receive("test/file");
+			notify("test/readFile", { path });
+			return (await file).params.result;
+		},
 		close: () => notify("textDocument/didClose", { textDocument: { uri: WORKFLOW } }),
 	};
 }
@@ -179,5 +197,61 @@ describe("actionlint", { concurrency: true }, () => {
 		editor.close();
 		await sleep(SETTLE_MS);
 		assert.deepEqual(editor.published.flat(), []);
+	});
+});
+
+describe("language server", { concurrency: true, timeout: 10_000 }, () => {
+	test("gets the files it asks for", async (context) => {
+		const editor = start(context, {});
+		const file = path("fixtures/server.mjs");
+		assert.equal(await editor.readFile(pathToFileURL(file).href), await readFile(file, "utf8"));
+	});
+
+	for (const uri of ["file:///does/not/exist.yml", "https://example.com/ci.yml", undefined]) {
+		test(`gets null instead of ${uri}`, async (context) => {
+			assert.equal(await start(context, {}).readFile(uri), null);
+		});
+	}
+
+	test("completion edits end at the end of the line", async (context) => {
+		const item = (textEdit) => ({ label: "x", textEdit });
+		const response = [
+			item({ newText: "x", range: range(1, 2, 7) }),
+			item({ newText: "x", insert: range(0, 0, 9), replace: range(0, 0, 2) }),
+			{ label: "no edit" },
+		];
+		const expected = [
+			item({ newText: "x", range: range(1, 2, 2) }),
+			item({ newText: "x", insert: range(0, 0, 3), replace: range(0, 0, 2) }),
+			{ label: "no edit" },
+		];
+		for (const [result, clipped] of [
+			[response, expected],
+			[{ isIncomplete: false, items: response }, { isIncomplete: false, items: expected }],
+		]) {
+			const editor = start(context, { responses: { "textDocument/completion": result } });
+			editor.open("on:\n  \n");
+			assert.deepEqual(await editor.request("textDocument/completion"), clipped);
+		}
+	});
+
+	test("links to $/ workflows point at the file", async (context) => {
+		const links = [
+			"file:///my%20repo/%24/.github/workflows/a.yml",
+			"file:///other/%24/.github/workflows/a.yml",
+			"https://github.com/actions/checkout",
+		].map((target) => ({ target }));
+		const editor = start(context, {
+			responses: { "textDocument/documentLink": links },
+			options: { repos: [{ workspaceUri: "file:///my%20repo/" }] },
+		});
+		const fixed = await editor.request("textDocument/documentLink");
+		assert.deepEqual(fixed, [{ target: "file:///my%20repo/.github/workflows/a.yml" }, ...links.slice(1)]);
+	});
+
+	test("other responses are passed through", async (context) => {
+		const hover = { contents: "é" };
+		const editor = start(context, { responses: { "textDocument/hover": hover } });
+		assert.deepEqual(await editor.request("textDocument/hover"), hover);
 	});
 });

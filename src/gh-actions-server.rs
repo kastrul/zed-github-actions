@@ -1,5 +1,8 @@
-use std::collections::HashSet;
-use zed_extension_api::*;
+use std::collections::{HashMap, HashSet};
+use zed_extension_api::{
+	http_client::{HttpMethod, HttpRequest},
+	*,
+};
 
 const PACKAGE_NAME: &str = "@actions/languageserver";
 const BINARY_NAME: &str = "actions-languageserver";
@@ -8,6 +11,8 @@ const PROXY_SOURCE: &str = include_str!("proxy.mjs");
 
 struct GitHubActionsExtension {
 	installed: HashSet<String>,
+	/// Repository owner -> whether it's an organization.
+	organizations: HashMap<String, bool>,
 }
 
 impl GitHubActionsExtension {
@@ -66,15 +71,12 @@ impl GitHubActionsExtension {
 		Ok(())
 	}
 
-	/// Finds a GitHub token in `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`, unless
-	/// the user already set `sessionToken` in their settings.
-	fn session_token(id: &LanguageServerId, worktree: &Worktree) -> Option<String> {
-		let user_token = settings::LspSettings::for_worktree(id.as_ref(), worktree)
-			.ok()
-			.and_then(|settings| settings.initialization_options)
-			.and_then(|options| options.get("sessionToken")?.as_str().map(str::to_owned));
-		if user_token.is_some_and(|token| !token.is_empty()) {
-			return None;
+	/// Finds a GitHub token in the user's `sessionToken` setting, `GITHUB_TOKEN`,
+	/// `GH_TOKEN`, or `gh auth token`.
+	fn session_token(user_options: &serde_json::Value, worktree: &Worktree) -> Option<String> {
+		let user_token = user_options["sessionToken"].as_str().map(str::to_owned);
+		if let Some(token) = user_token.filter(|token| !token.is_empty()) {
+			return Some(token);
 		}
 
 		let env = worktree.shell_env();
@@ -100,7 +102,11 @@ impl GitHubActionsExtension {
 
 	/// Builds the `RepositoryContext` the server needs to look up action inputs,
 	/// runner labels, etc. Returns `None` if the origin isn't a GitHub repository.
-	fn repo_context(worktree: &Worktree) -> Option<serde_json::Value> {
+	fn repo_context(
+		&mut self,
+		worktree: &Worktree,
+		token: Option<&str>,
+	) -> Option<serde_json::Value> {
 		// Ask git instead of reading `.git/config`: Zed's `file_scan_exclusions` hide
 		// `.git` from `read_text_file` by default, and `.git` is a file in git
 		// worktrees and submodules.
@@ -117,11 +123,41 @@ impl GitHubActionsExtension {
 
 		Some(serde_json::json!({
 			"id": 0,
+			// The server only uses this to fetch the organization's secrets and
+			// variables, which it can't do without a token.
+			"organizationOwned": token.is_some_and(|token| self.is_organization(&owner, token)),
 			"owner": owner,
 			"name": name,
-			"organizationOwned": false,
 			"workspaceUri": file_uri(&root_path),
 		}))
+	}
+
+	/// Asks GitHub whether `owner` is an organization. Returns `false` if the request
+	/// fails, and tries again the next time the server starts.
+	fn is_organization(&mut self, owner: &str, token: &str) -> bool {
+		if let Some(&is_organization) = self.organizations.get(owner) {
+			return is_organization;
+		}
+		let response = HttpRequest::builder()
+			.method(HttpMethod::Get)
+			.url(format!("https://api.github.com/users/{owner}"))
+			.header("Accept", "application/vnd.github+json")
+			.header("Authorization", format!("Bearer {token}"))
+			.header("User-Agent", "zed-github-actions")
+			.build()
+			.and_then(|request| request.fetch());
+		let is_organization = match response {
+			Ok(response) => parse_is_organization(&response.body),
+			Err(error) => {
+				println!("Failed to look up the repository's owner: {error}");
+				None
+			}
+		};
+		if let Some(is_organization) = is_organization {
+			self.organizations
+				.insert(owner.to_string(), is_organization);
+		}
+		is_organization.unwrap_or(false)
 	}
 }
 
@@ -142,6 +178,13 @@ fn parse_github_remote(url: &str) -> Option<(String, String)> {
 		return None;
 	}
 	Some((owner.to_string(), name.to_string()))
+}
+
+/// Reads the type of an account from GitHub's `/users/{username}` response. Returns
+/// `None` for other responses, such as errors.
+fn parse_is_organization(body: &[u8]) -> Option<bool> {
+	let user: serde_json::Value = serde_json::from_slice(body).ok()?;
+	Some(user.get("type")?.as_str()? == "Organization")
 }
 
 /// Converts a directory path to a `file://` URI with a trailing slash, encoded the
@@ -183,6 +226,7 @@ impl Extension for GitHubActionsExtension {
 	fn new() -> Self {
 		Self {
 			installed: HashSet::new(),
+			organizations: HashMap::new(),
 		}
 	}
 
@@ -222,10 +266,20 @@ impl Extension for GitHubActionsExtension {
 	) -> Result<Option<serde_json::Value>> {
 		// Zed merges `lsp.gh-actions-language-server.initialization_options` from the
 		// user's settings over these, so any key set there takes precedence.
-		let mut options = serde_json::json!({
-			"sessionToken": Self::session_token(language_server_id, worktree).unwrap_or_default()
-		});
-		if let Some(repo) = Self::repo_context(worktree) {
+		let user_options =
+			settings::LspSettings::for_worktree(language_server_id.as_ref(), worktree)
+				.ok()
+				.and_then(|settings| settings.initialization_options)
+				.unwrap_or_default();
+		let token = Self::session_token(&user_options, worktree);
+		// With a custom API URL, the token may belong to a GitHub Enterprise Server, so
+		// don't send it to github.com.
+		let github_token = token
+			.as_deref()
+			.filter(|_| user_options["gitHubApiUrl"].is_null());
+		let repo = self.repo_context(worktree, github_token);
+		let mut options = serde_json::json!({ "sessionToken": token.unwrap_or_default() });
+		if let Some(repo) = repo {
 			options["repos"] = serde_json::json!([repo]);
 		}
 		Ok(Some(options))
@@ -253,6 +307,23 @@ mod tests {
 		}
 		assert_eq!(parse_github_remote("https://gitlab.com/o/n.git"), None);
 		assert_eq!(parse_github_remote("https://github.com/o"), None);
+	}
+
+	#[test]
+	fn reads_account_type() {
+		assert_eq!(
+			parse_is_organization(br#"{"login":"o","type":"Organization"}"#),
+			Some(true)
+		);
+		assert_eq!(
+			parse_is_organization(br#"{"login":"o","type":"User"}"#),
+			Some(false)
+		);
+		assert_eq!(
+			parse_is_organization(br#"{"message":"Bad credentials"}"#),
+			None
+		);
+		assert_eq!(parse_is_organization(b"<html>"), None);
 	}
 
 	#[test]
