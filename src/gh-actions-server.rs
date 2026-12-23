@@ -119,7 +119,15 @@ impl GitHubActionsExtension {
 		if output.status != Some(0) {
 			return None;
 		}
-		let (owner, name) = parse_github_remote(String::from_utf8(output.stdout).ok()?.trim())?;
+		let url = String::from_utf8(output.stdout).ok()?;
+		let url = url.trim();
+		let (owner, name) = parse_github_remote(url).or_else(|| {
+			let (host, path) = split_ssh_remote(url)?;
+			if !Self::is_github_ssh_alias(host, worktree) {
+				return None;
+			}
+			parse_repo_path(path)
+		})?;
 
 		Some(serde_json::json!({
 			"id": 0,
@@ -130,6 +138,19 @@ impl GitHubActionsExtension {
 			"name": name,
 			"workspaceUri": file_uri(&root_path),
 		}))
+	}
+
+	/// Checks if `host` is an alias of github.com in the user's SSH config, as used to
+	/// pick a key per account. `ssh -G` prints the resolved config without connecting.
+	fn is_github_ssh_alias(host: &str, worktree: &Worktree) -> bool {
+		process::Command::new("ssh")
+			.args(["-G", host])
+			.envs(worktree.shell_env())
+			.output()
+			.is_ok_and(|output| {
+				output.status == Some(0)
+					&& is_github_ssh_config(&String::from_utf8_lossy(&output.stdout))
+			})
 	}
 
 	/// Asks GitHub whether `owner` is an organization. Returns `false` if the request
@@ -172,12 +193,42 @@ fn parse_github_remote(url: &str) -> Option<(String, String)> {
 	]
 	.iter()
 	.find_map(|prefix| url.strip_prefix(prefix))?;
-	let path = path.trim_end_matches('/');
+	parse_repo_path(path)
+}
+
+/// Parses `owner` and `name` from the path of a GitHub remote URL.
+fn parse_repo_path(path: &str) -> Option<(String, String)> {
+	let path = path.trim_matches('/');
 	let (owner, name) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
 	if owner.is_empty() || name.is_empty() || name.contains('/') {
 		return None;
 	}
 	Some((owner.to_string(), name.to_string()))
+}
+
+/// Splits an SSH remote URL (`git@host:o/n` or `ssh://git@host:22/o/n`) into its host
+/// and path.
+fn split_ssh_remote(url: &str) -> Option<(&str, &str)> {
+	let (authority, path) = match url.strip_prefix("ssh://") {
+		Some(rest) => rest.split_once('/')?,
+		None if url.contains("://") => return None,
+		None => url.split_once(':')?,
+	};
+	let host = authority
+		.rsplit_once('@')
+		.map_or(authority, |(_, host)| host);
+	let host = host.split_once(':').map_or(host, |(host, _)| host);
+	// `ssh` would read a leading `-` as an option.
+	(!host.is_empty() && !host.starts_with('-')).then_some((host, path))
+}
+
+/// Checks if the output of `ssh -G` points to GitHub. `ssh.github.com` is GitHub's
+/// host for SSH over the HTTPS port.
+fn is_github_ssh_config(config: &str) -> bool {
+	config
+		.lines()
+		.filter_map(|line| line.strip_prefix("hostname "))
+		.any(|host| matches!(host.trim(), "github.com" | "ssh.github.com"))
 }
 
 /// Reads the type of an account from GitHub's `/users/{username}` response. Returns
@@ -307,6 +358,38 @@ mod tests {
 		}
 		assert_eq!(parse_github_remote("https://gitlab.com/o/n.git"), None);
 		assert_eq!(parse_github_remote("https://github.com/o"), None);
+	}
+
+	#[test]
+	fn splits_ssh_remotes() {
+		for url in [
+			"git@github-work:o/n.git",
+			"github-work:o/n.git",
+			"ssh://git@github-work/o/n.git",
+			"ssh://git@github-work:22/o/n.git",
+		] {
+			let (host, path) = split_ssh_remote(url).unwrap();
+			assert_eq!(host, "github-work", "{url}");
+			assert_eq!(
+				parse_repo_path(path),
+				Some(("o".to_string(), "n".to_string())),
+				"{url}"
+			);
+		}
+		for url in ["https://gitlab.com/o/n.git", "/srv/n.git", "git@-F/x:o/n"] {
+			assert_eq!(split_ssh_remote(url), None, "{url}");
+		}
+	}
+
+	#[test]
+	fn recognizes_github_ssh_config() {
+		assert!(is_github_ssh_config(
+			"user git\nhostname github.com\nport 22\n"
+		));
+		assert!(is_github_ssh_config("hostname ssh.github.com\nport 443\n"));
+		assert!(!is_github_ssh_config(
+			"host github.com\nhostname gitlab.com\n"
+		));
 	}
 
 	#[test]

@@ -27,3 +27,8 @@ args = ["auth", "token"]
 kind = "process:exec"
 command = "git"
 args = ["-C", "*", "remote", "get-url", "origin"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "ssh"
+args = ["-G", "*"]

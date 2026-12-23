@@ -179,9 +179,10 @@ these defaults, and each key you set replaces the default for that key:
 
 ### Repository
 
-The extension runs `git remote get-url origin` in the worktree root to fill in `repos`. Local reusable workflows and
-action input completion need this entry. If git isn't installed or `origin` isn't on github.com, the extension sends no
-`repos`, and you can set it yourself. Zed replaces the whole array, so include every field:
+The extension runs `git remote get-url origin` in the worktree root to fill in `repos`. If the remote uses an SSH host
+alias, such as `git@github-work:owner/repo.git`, it runs `ssh -G` to check that the alias points to github.com. Local
+reusable workflows and action input completion need this entry. If git isn't installed or `origin` isn't on github.com,
+the extension sends no `repos`, and you can set it yourself. Zed replaces the whole array, so include every field:
 
 ```jsonc
 {
